@@ -1943,6 +1943,6 @@
 
 
 ;; Print version information
-(def MARINETTE-GLS-VERSION '0.3.3')
+(def MARINETTE-GLS-VERSION '0.3.4')
 (mari-printline (array (: colorViolet) 'Marinette v' MARINETTE-GLS-VERSION ' is loaded at ' (def MARINETTE-GLS-TIME (- (time) MARINETTE-GLS-TIME)) '! \\(^.^)/' (: CT)))
 (def DO-GLS-TIME (time))
