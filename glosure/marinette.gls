@@ -66,20 +66,71 @@
         (set sorted key (at macros key))))
     (@= macros sorted)))
 
-;; Creates hidden directory with random name
+;; Preserve API error messages without treating them as files or lists.
+(defun mari-infil-failure (message detail)
+    (join (array 'infil: ' message ' [received ' (typeof detail) ']'
+        (if (== 'string' (typeof detail)) (+ ' ' detail) '')) ''))
+
+;; Creates a hidden directory, or returns an error string.
+;; Only lists enter the queue. Permission failures never become queue entries.
 (defun mari-mkdir-hidden-infil (computer) (begin
-    (def root ((_ computer File) computer '/'))
-    (def folders ((_ root get_folders) root))
-    (def return null)
-    (while folders (begin
-        (def folder (pull folders))
-        (def folder-name (+ '.' (gl-random-string 5)))
-        (if (== 1 ((_ computer create_folder) computer ((_ folder path) folder) folder-name)) (begin
-            (def folders (array))
-            (def return ((_ computer File) computer (gl-pathcat (array ((_ folder path) folder) folder-name)))))
+    (def result null)
+    (def failure 'infil: no accessible writable folder was found.')
+    (def folders (array))
+    (def visited (array))
+    (def inspected 0)
+    (def traversal-limit 4096)
+    (if (!= 'computer' (typeof computer))
+        (def failure (mari-infil-failure 'host_computer failed.' computer))
+    (begin
+        (def root ((_ computer File) computer '/'))
+        (if (!= 'file' (typeof root))
+            (def failure (mari-infil-failure 'could not open /.' root))
+        (if (!= 1 (* (== 1 ((_ root has_permission) root 'r')) (== 1 ((_ root has_permission) root 'x'))))
+            (def failure 'infil: cannot list / with the current permissions.')
         (begin
-            (def folders (+ folders ((_ folder get_folders) folder)))))))
-    return))
+            (def children ((_ root get_folders) root))
+            (if (== 'list' (typeof children))
+                (def folders (+ (array) children))
+                (def failure (mari-infil-failure 'could not list /.' children))))))))
+    (while (* (> (len folders) 0) (< inspected traversal-limit)) (begin
+        (def folder (pull folders))
+        (++ inspected)
+        (if (!= 'file' (typeof folder)) (begin
+            (def failure (mari-infil-failure 'folder listing contained an invalid entry.' folder))
+            (def folders (array)))
+        (begin
+            (def path ((_ folder path) folder))
+            (def valid-path 0)
+            (if (== 'string' (typeof path))
+                (if (== '/' (slice path 0 1))
+                    (def valid-path 1)))
+            (if (== 0 valid-path) (begin
+                (def failure (mari-infil-failure 'could not read a folder path.' path))
+                (def folders (array)))
+            (if (== null (indexOf visited path)) (begin
+                (push visited path)
+                (if (== 1 (* (== 1 ((_ folder has_permission) folder 'w')) (== 1 ((_ folder has_permission) folder 'x')))) (begin
+                    (def folder-name (+ '.' (gl-random-string 5)))
+                    (def created ((_ computer create_folder) computer path folder-name))
+                    (def folders (array))
+                    (if (== 1 created) (begin
+                        (def created-file ((_ computer File) computer (gl-pathcat (array path folder-name))))
+                        (if (== 'file' (typeof created-file))
+                            (def result created-file)
+                            (def failure (mari-infil-failure 'could not reopen the created folder.' created-file))))
+                    (begin
+                        (def failure (mari-infil-failure (+ 'could not create a folder in ' path) created)))))
+                (if (== 1 (* (== 1 ((_ folder has_permission) folder 'r')) (== 1 ((_ folder has_permission) folder 'x')))) (begin
+                    (def children ((_ folder get_folders) folder))
+                    (if (== 'list' (typeof children))
+                        (def folders (+ folders children))
+                    (begin
+                        (def failure (mari-infil-failure (+ 'could not list ' path) children))
+                        (def folders (array))))))))))))))
+    (if (> (len folders) 0)
+        (def failure 'infil: folder search stopped after 4096 entries.'))
+    (if (== 'file' (typeof result)) result failure)))
 
 ;; Get a debug library from the top of the BUFFER
 (defun mari-buffer-top-debug-library () (begin
@@ -1251,9 +1302,13 @@
                 (char 10))
         (begin
             (def infil-folder (mari-mkdir-hidden-infil ((_ shell host_computer) shell)))
-            (def rkit (gl-get-rkit))
+            (def rkit null)
+            (if (== 'file' (typeof infil-folder))
+                (def rkit (gl-get-rkit)))
             (if (!= 'file' (typeof infil-folder))
-                'infil: target could not be infiltrated silently.'
+                (if (== 'string' (typeof infil-folder))
+                    infil-folder
+                    (mari-infil-failure 'folder setup failed.' infil-folder))
             (if (!= 'file' (typeof rkit))
                 'infil: no rkit found on the host.'
             (begin
@@ -1321,7 +1376,9 @@
             (def faulty-machines (array))
             (def addresses-generated 0)
             (def count (to_int a2))
-            (while (> count 0) (begin
+            (def stopped 0)
+            (def stop-reason '')
+            (while (* (> count 0) (== 0 stopped)) (begin
                 (if (* (>= addresses-generated 5) (== 0 (% addresses-generated 5)))
                     (mari-printline (array 'Currently past ' addresses-generated ' addresses so far...')))
                 (def rnip ((|> rnip) '1'))
@@ -1339,25 +1396,36 @@
                         (def shell-index (to_int (slice line (+ 1 (indexOf line '[')) (indexOf line ']'))))
                         (def public-address (to_int (slice line (+ 1 (indexOf line '@')) (indexOf line '/'))))
                         (def local-address (to_int (slice line (+ 1 (indexOf line '/')) (len line))))
-                        (if (* (== 0 is-bruted) (* (!= 0 shell-index) (== rnip public-address))) (begin
+                        (if (* (* (== 0 stopped) (== 0 is-bruted)) (* (!= 0 shell-index) (== rnip public-address))) (begin
                             (def shell (at ((|> bios) '-B') shell-index))
                             (def five-hell (infil '-g' shell))
-                            ((|> run) five-hell 'kore --silent || brutus | undercover -b || kore --silent || return y' shell)
-                            (def lookup-addresses (join (array public-address ':' local-address) ''))
-                            (foreach key value (get_custom_object)
-                                (if (* (== 0 is-bruted) (== lookup-addresses value)) (begin
-                                    (KRAKEN 'add' rnip key)
-                                    (mari-printline (array 'Added root@' key ' ' rnip ' 22 to Map.conf!'))
-                                    (-- count)
-                                    (def is-bruted 1))))))))
+                            (def valid-infil-path 0)
+                            (if (== 'string' (typeof five-hell))
+                                (if (== '/' (slice five-hell 0 1))
+                                    (def valid-infil-path 1)))
+                            (if (== 0 valid-infil-path) (begin
+                                (def stopped 1)
+                                (def stop-reason (mari-infil-failure 'folder setup did not return a program path.' five-hell)))
+                            (begin
+                                ((|> run) five-hell 'kore --silent || brutus | undercover -b || kore --silent || return y' shell)
+                                (def lookup-addresses (join (array public-address ':' local-address) ''))
+                                (foreach key value (get_custom_object)
+                                    (if (* (== 0 is-bruted) (== lookup-addresses value)) (begin
+                                        (KRAKEN 'add' rnip key)
+                                        (mari-printline (array 'Added root@' key ' ' rnip ' 22 to Map.conf!'))
+                                        (-- count)
+                                        (def is-bruted 1))))))))))
                     (if (== 0 is-bruted)
                         (push faulty-machines rnip))))))
             (:= SILENT silent-state)
-            (mari-printline (array 'A total of ' a2 ' NPC machines have been added to Map.conf!'))
-            (if (!= 0 (len faulty-machines)) (begin
-                (mari-printline 'Warning: these machines could not be rooted and you absolutely must root them and cover your traces yourself!')
-                (gl-break-silence (join faulty-machines ', '))))
-            'Note: it is adviced to run <b>undercover -b -c</b> to avoid detection!'))))
+            (if (== 1 stopped)
+                (join (array 'kraken: stopped after ' (- (to_int a2) count) ' of ' a2 ' entries. ' stop-reason) '')
+            (begin
+                (mari-printline (array 'A total of ' a2 ' NPC machines have been added to Map.conf!'))
+                (if (!= 0 (len faulty-machines)) (begin
+                    (mari-printline 'Warning: these machines could not be rooted and you absolutely must root them and cover your traces yourself!')
+                    (gl-break-silence (join faulty-machines ', '))))
+                'Note: it is adviced to run <b>undercover -b -c</b> to avoid detection!'))))))
     (begin
         (KRAKEN a1 a2 a3 a4))))))
 
@@ -1875,6 +1943,6 @@
 
 
 ;; Print version information
-(def MARINETTE-GLS-VERSION '0.3.3')
+(def MARINETTE-GLS-VERSION '0.3.4')
 (mari-printline (array (: colorViolet) 'Marinette v' MARINETTE-GLS-VERSION ' is loaded at ' (def MARINETTE-GLS-TIME (- (time) MARINETTE-GLS-TIME)) '! \\(^.^)/' (: CT)))
 (def DO-GLS-TIME (time))
